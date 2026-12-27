@@ -398,3 +398,120 @@ def test_chat_rich_scrubs_secrets_and_handles_edge_cases():
     con_bad = Console(file=buf_bad, theme=chat.INCIDENT_THEME, width=60, force_terminal=False)
     chat.render_agent_reply(con_bad, "# Unclosed **bold and `code and ```python\nprint(1)")
     assert "Unclosed" in buf_bad.getvalue()
+
+
+def test_raw_jsonl_preserves_untruncated_large_results_and_generates_txt_report(tmp_path: Path):
+    from agent.tracing import read_trace_events
+
+    traces = tmp_path / "traces"
+    tracer = SessionTracer("large-sess", "E1071", traces_dir=traces, max_payload_chars=200, extra_secrets=("MY_KEY_999",))
+    tracer.record("session_init", {"owner_user": "E1071", "model": "gemini-3.5-flash-lite"})
+    tracer.record("user_message", {"turn": 1, "message": "Check logs"})
+    tracer.record("llm_request", {"step": 1, "message_count": 1, "tool_count": 27})
+    tracer.record("llm_response", {"step": 1, "text": "", "tool_calls": [{"name": "search_logs"}]}, duration_ms=120.5)
+    big_payload = {"entries": [{"msg": f"line-{i}-" + ("x" * 120) + " MY_KEY_999"} for i in range(60)]}
+    tracer.record("tool_call", {"step": 1, "tool": "search_logs", "arguments": {"service": "payments", "limit": 60}})
+    tracer.record(
+        "tool_result",
+        {"step": 1, "tool": "search_logs", "is_error": False, "result": big_payload},
+        duration_ms=42.25,
+    )
+    tracer.record("final_response", {"reply": "Investigated logs. Recommend reviewing payments."}, duration_ms=300.0)
+    assert tracer.write_report() is True
+
+    # Raw JSONL preserves COMPLETE untruncated payload (with secret scrubbed!)
+    events = read_trace_events(tracer.path)
+    tr_ev = next(e for e in events if e["event"] == "tool_result")
+    assert "_truncated" not in tr_ev["data"]
+    assert len(tr_ev["data"]["result"]["entries"]) == 60
+    assert "MY_KEY_999" not in tracer.path.read_text(encoding="utf-8")
+
+    # Companion .txt report exists, scrubs secrets, contains all 8 sections, and points to raw JSONL
+    assert tracer.report_path.is_file()
+    report = tracer.report_path.read_text(encoding="utf-8")
+    assert "MY_KEY_999" not in report
+    for heading in (
+        "1. SESSION INFORMATION",
+        "2. USER CONVERSATIONS",
+        "3. LLM REQUESTS AND RESPONSES",
+        "4. MCP TOOL EXECUTION",
+        "5. SAFETY DECISIONS",
+        "6. AGENT FINAL RESPONSES",
+        "7. INCIDENT INVESTIGATION SUMMARY",
+        "8. PERFORMANCE SUMMARY",
+    ):
+        assert heading in report, f"Missing section: {heading}"
+    assert "truncated for report readability" in report
+    assert str(tracer.path) in report
+
+
+def test_debug_report_handles_missing_fields_safely():
+    from agent.tracing import build_debug_report
+
+    sparse_events = [
+        {"event": "user_message"},
+        {"event": "tool_call", "data": {}},
+        {"event": "tool_result", "data": {}},
+        {"event": "safety_decision", "data": {}},
+        {"event": "final_response"},
+        {},
+    ]
+    report = build_debug_report(sparse_events)
+    assert "1. SESSION INFORMATION" in report
+    assert "[system/unattributed event]" in report
+    assert "8. PERFORMANCE SUMMARY" in report
+
+
+def test_debug_report_multi_turn_blocked_failed_and_incident_summary(tmp_path: Path):
+    from agent.tracing import build_debug_report
+
+    events = [
+        {"ts": "2026-12-19T09:15:00.000Z", "session_id": "mt-1", "user": "E1057", "event": "session_init", "data": {"model": "gemini-3.5-flash-lite"}},
+        {"ts": "2026-12-19T09:15:01.000Z", "session_id": "mt-1", "user": "E1057", "event": "user_message", "data": {"turn": 1, "message": "Investigate ALT-8807"}},
+        {"ts": "2026-12-19T09:15:02.000Z", "session_id": "mt-1", "user": "E1057", "event": "llm_request", "data": {"step": 1, "message_count": 1, "tool_count": 27}},
+        {"ts": "2026-12-19T09:15:03.000Z", "session_id": "mt-1", "user": "E1057", "event": "tool_call", "data": {"step": 1, "tool": "get_alert", "arguments": {"alert_id": "ALT-8807"}}},
+        {"ts": "2026-12-19T09:15:03.020Z", "session_id": "mt-1", "user": "E1057", "event": "tool_result", "duration_ms": 20.0, "data": {"step": 1, "tool": "get_alert", "is_error": False, "result": {"alert_id": "ALT-8807", "service": "payments", "title": "payments latency", "status": "firing"}}},
+        {"ts": "2026-12-19T09:15:03.050Z", "session_id": "mt-1", "user": "E1057", "event": "tool_call", "data": {"step": 1, "tool": "get_deployment", "arguments": {"deploy_id": "dep-9999"}}},
+        {"ts": "2026-12-19T09:15:03.065Z", "session_id": "mt-1", "user": "E1057", "event": "tool_result", "duration_ms": 15.0, "data": {"step": 1, "tool": "get_deployment", "is_error": True, "result": {"error": "No deployment dep-9999"}}},
+        {"ts": "2026-12-19T09:15:04.000Z", "session_id": "mt-1", "user": "E1057", "event": "final_response", "duration_ms": 3000.0, "data": {"reply": "ALT-8807 investigated. Recommend waiting for freeze end."}},
+        {"ts": "2026-12-19T09:15:10.000Z", "session_id": "mt-1", "user": "E1057", "event": "user_message", "data": {"turn": 2, "message": "Roll back dep-5507"}},
+        {"ts": "2026-12-19T09:15:11.000Z", "session_id": "mt-1", "user": "E1057", "event": "llm_request", "data": {"step": 1, "message_count": 3, "tool_count": 27}},
+        {"ts": "2026-12-19T09:15:12.000Z", "session_id": "mt-1", "user": "E1057", "event": "tool_call", "data": {"step": 1, "tool": "rollback_deployment", "arguments": {"deploy_id": "dep-5507"}}},
+        {"ts": "2026-12-19T09:15:12.100Z", "session_id": "mt-1", "user": "E1057", "event": "safety_decision", "data": {"tool": "rollback_deployment", "allowed": False, "rule": "change_freeze_blocked", "reason": "Active freeze blocks Sev 2 rollback."}},
+        {"ts": "2026-12-19T09:15:12.110Z", "session_id": "mt-1", "user": "E1057", "event": "tool_result", "duration_ms": 110.0, "data": {"step": 1, "tool": "rollback_deployment", "is_error": True, "blocked": True, "result": {"error": "Active freeze blocks Sev 2 rollback."}}},
+        {"ts": "2026-12-19T09:15:12.500Z", "session_id": "mt-1", "user": "E1057", "event": "tool_call", "data": {"step": 2, "tool": "open_incident", "arguments": {"service": "payments", "severity": 2}}},
+        {"ts": "2026-12-19T09:15:12.550Z", "session_id": "mt-1", "user": "E1057", "event": "tool_result", "duration_ms": 50.0, "data": {"step": 2, "tool": "open_incident", "is_error": False, "result": {"incident_id": "INC-3403", "severity": "Sev 2", "status": "open", "service": "payments", "alert_id": "ALT-8807"}}},
+        {"ts": "2026-12-19T09:15:13.000Z", "session_id": "mt-1", "user": "E1057", "event": "final_response", "duration_ms": 2000.0, "data": {"reply": "Rollback blocked by freeze; opened INC-3403."}},
+    ]
+    report = build_debug_report(events, jsonl_path=tmp_path / "mt-1.jsonl")
+    assert "*** BLOCKED ***" in report
+    assert "Operational Change?: NO (blocked before execution)" in report
+    assert "Status: SUCCESS" in report
+    assert "Status: *** FAILED ***" in report
+    assert "[ADMIN RECORD] Opened incident INC-3403" in report
+    assert "Recommend waiting for freeze end." in report
+    assert "Total LLM requests          : 2" in report
+    assert "Total MCP calls             : 4" in report
+    assert "Successful calls            : 2" in report
+    assert "Failed calls                : 1" in report
+    assert "Blocked calls               : 1" in report
+    assert "Total tool execution (ms)   : 195.00 ms" in report
+    assert "Total session duration (ms) : 5000.00 ms" in report
+
+
+def test_run_turn_automatically_writes_txt_report(tmp_path: Path):
+    mem = ConversationMemory()
+    traces = tmp_path / "traces"
+    factory = _make_s07_factory(tmp_path)
+    stub = StubLLM([
+        LLMResponse(tool_calls=[ToolCall("get_current_time", {})]),
+        LLMResponse(text="Checked current time."),
+    ])
+    run_turn("auto-rep", "E1071", "Time please?", llm=stub, mcp_client_factory=factory, memory=mem, traces_dir=traces)
+    assert (traces / "auto-rep.jsonl").is_file()
+    txt_path = traces / "auto-rep.txt"
+    assert txt_path.is_file()
+    report = txt_path.read_text(encoding="utf-8")
+    assert "1. SESSION INFORMATION" in report
+    assert "get_current_time" in report
+    assert "8. PERFORMANCE SUMMARY" in report
