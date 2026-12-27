@@ -165,6 +165,7 @@ async def _run_turn_async(
         if error:
             tracer.record("error", {"error": error})
         tracer.record("final_response", {"reply": reply}, duration_ms=_elapsed_ms(turn_start))
+        tracer.write_report()
         return reply
 
     # Enforce session ownership (prevents another employee taking over an existing session).
