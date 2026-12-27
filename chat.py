@@ -168,9 +168,67 @@ def _format_duration(ms: float | None) -> str:
     return f"{ms:.0f} ms"
 
 
+def _ensure_safe_stream(stream: Any) -> None:
+    """Safely configure real streams: UTF-8 on interactive TTYs, replace errors on legacy pipes."""
+    if stream is None or not hasattr(stream, "reconfigure"):
+        return
+    try:
+        if getattr(stream, "isatty", lambda: False)():
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        else:
+            # Keep the pipe's declared encoding (so cp1252 subprocess callers decode cleanly)
+            # while preventing UnicodeEncodeError on stray characters.
+            stream.reconfigure(errors="replace")
+    except (AttributeError, OSError, ValueError, TypeError):
+        pass
+
+
+def _stream_supports_unicode(stream: Any) -> bool:
+    """Return True when the target stream can encode Veldra's decorative Unicode glyphs."""
+    enc = getattr(stream, "encoding", None)
+    if not enc:
+        return True  # StringIO / in-memory test streams accept full Unicode.
+    try:
+        "◆✓✗⚠›…•·→─╭╮╰╯".encode(enc)
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
+
+
+def _glyphs(console: Console) -> dict[str, Any]:
+    """Return crisp Unicode symbols on UTF-8 streams, or clean ASCII fallbacks on cp1252."""
+    if _stream_supports_unicode(console.file):
+        return {
+            "diamond": "◆",
+            "ok": "✓",
+            "fail": "✗",
+            "warn": "⚠",
+            "prompt_arrow": "›",
+            "ellipsis": "…",
+            "dot": "•",
+            "sep": "·",
+            "arrow": "→",
+            "box": box.ROUNDED,
+        }
+    return {
+        "diamond": "*",
+        "ok": "+",
+        "fail": "x",
+        "warn": "!",
+        "prompt_arrow": ">",
+        "ellipsis": "...",
+        "dot": "*",
+        "sep": "|",
+        "arrow": "->",
+        "box": box.ASCII,
+    }
+
+
 def create_console(*, stderr: bool = False) -> Console:
-    """Create a Rich Console using the incident-response theme and live terminal width."""
-    return Console(theme=INCIDENT_THEME, stderr=stderr, soft_wrap=False)
+    """Create a Rich Console using the incident-response theme and safe Windows encoding."""
+    stream = sys.stderr if stderr else sys.stdout
+    _ensure_safe_stream(stream)
+    return Console(theme=INCIDENT_THEME, stderr=stderr, soft_wrap=False, safe_box=True)
 
 
 def generate_session_id(user: str) -> str:
@@ -203,30 +261,30 @@ def _probe_startup_status(employee_id: str) -> StartupStatus:
 
 def _format_engineer(employee_id: str, status: StartupStatus) -> str:
     if status.employee_name and status.employee_title:
-        return f"{employee_id} · {status.employee_name} ({status.employee_title})"
+        return f"{employee_id} - {status.employee_name} ({status.employee_title})"
     if status.employee_name:
-        return f"{employee_id} · {status.employee_name}"
+        return f"{employee_id} - {status.employee_name}"
     return employee_id
 
 
-def _format_readiness(has_api_key: bool, status: StartupStatus) -> Text:
+def _format_readiness(has_api_key: bool, status: StartupStatus, g: dict[str, Any]) -> Text:
     if has_api_key and status.mcp_connected:
-        return Text("✓ Ready", style="app.ok")
+        return Text(f"{g['ok']} Ready", style="app.ok")
     if not has_api_key and status.mcp_connected:
-        return Text("⚠ Degraded (GEMINI_API_KEY missing)", style="app.warning")
+        return Text(f"{g['warn']} Degraded (GEMINI_API_KEY missing)", style="app.warning")
     if has_api_key and not status.mcp_connected and status.mcp_note == "Not probed":
-        return Text("• Ready (MCP not probed)", style="cyan")
+        return Text(f"{g['dot']} Ready (MCP not probed)", style="cyan")
     if not has_api_key:
-        return Text("⚠ API key missing · MCP unavailable", style="app.warning")
-    return Text("✗ MCP unavailable", style="app.error")
+        return Text(f"{g['warn']} API key missing {g['sep']} MCP unavailable", style="app.warning")
+    return Text(f"{g['fail']} MCP unavailable", style="app.error")
 
 
-def _format_mcp_status(status: StartupStatus) -> Text:
+def _format_mcp_status(status: StartupStatus, g: dict[str, Any]) -> Text:
     if status.mcp_connected:
-        return Text(f"✓ {status.mcp_note}", style="app.ok")
+        return Text(f"{g['ok']} {status.mcp_note}", style="app.ok")
     if status.mcp_note == "Not probed":
-        return Text("• Not probed (custom responder)", style="dim")
-    return Text(f"✗ {status.mcp_note}", style="app.error")
+        return Text(f"{g['dot']} Not probed (custom responder)", style="dim")
+    return Text(f"{g['fail']} {status.mcp_note}", style="app.error")
 
 
 def _build_dashboard_panel(
@@ -241,14 +299,16 @@ def _build_dashboard_panel(
     total_ok: int = 0,
     total_fail: int = 0,
     include_session_stats: bool = False,
+    console: Console | None = None,
 ) -> Panel:
+    g = _glyphs(console) if console is not None else _glyphs(create_console())
     header = Table.grid(padding=(0, 1), expand=True)
     header.add_column()
     header.add_row(Text("VELDRA", style="app.title"))
     header.add_row(Text("AI INCIDENT RESPONSE AGENT", style="app.subtitle"))
     header.add_row(
         Text(
-            "Veldra Incident Response Agent · Intelligent Operations & Policy-Enforced Response",
+            f"Veldra Incident Response Agent {g['sep']} Intelligent Operations & Policy-Enforced Response",
             style="app.tagline",
         )
     )
@@ -257,15 +317,15 @@ def _build_dashboard_panel(
     meta.add_column(style="app.meta_key", width=11, no_wrap=True)
     meta.add_column(style="app.meta_val", ratio=1)
     meta.add_row("MODEL", model)
-    meta.add_row("MCP", _format_mcp_status(status))
+    meta.add_row("MCP", _format_mcp_status(status, g))
     meta.add_row("ENGINEER", _format_engineer(employee_id, status))
     meta.add_row("SESSION", session_id)
-    meta.add_row("STATUS", _format_readiness(has_api_key, status))
+    meta.add_row("STATUS", _format_readiness(has_api_key, status, g))
     meta.add_row("TRACE", str(trace_file))
     if include_session_stats:
         meta.add_row(
             "ACTIVITY",
-            Text(f"Turns: {turn_count}  ·  ✓ {total_ok} tool calls ok  ·  ✗ {total_fail} failed", style="cyan"),
+            Text(f"Turns: {turn_count}  {g['sep']}  {g['ok']} {total_ok} tool calls ok  {g['sep']}  {g['fail']} {total_fail} failed", style="cyan"),
         )
 
     body = Table.grid(padding=(0, 0), expand=True)
@@ -277,8 +337,8 @@ def _build_dashboard_panel(
     return Panel(
         Padding(body, (0, 1)),
         border_style="cyan",
-        box=box.ROUNDED,
-        title="[app.section]◆ CONSOLE[/app.section]",
+        box=g["box"],
+        title=f"[app.section]{g['diamond']} CONSOLE[/app.section]",
         title_align="right",
     )
 
@@ -294,6 +354,7 @@ def render_welcome_screen(
     status: StartupStatus,
 ) -> None:
     """Render the startup VELDRA dashboard, welcome message, suggested prompts, and commands."""
+    g = _glyphs(console)
     console.print(
         _build_dashboard_panel(
             employee_id=employee_id,
@@ -302,6 +363,7 @@ def render_welcome_screen(
             has_api_key=has_api_key,
             trace_file=trace_file,
             status=status,
+            console=console,
         )
     )
     console.print()
@@ -315,7 +377,7 @@ def render_welcome_screen(
     prompts_tbl.add_column(style="cyan", no_wrap=True)
     prompts_tbl.add_column(style="bright_white")
     for p in SUGGESTED_PROMPTS:
-        prompts_tbl.add_row("›", p)
+        prompts_tbl.add_row(g["prompt_arrow"], p)
 
     cmds_tbl = Table.grid(padding=(0, 2))
     cmds_tbl.add_column(style="bold magenta", no_wrap=True)
@@ -328,7 +390,7 @@ def render_welcome_screen(
         title="[app.section]Suggested Prompts[/app.section]",
         title_align="left",
         border_style="dim cyan",
-        box=box.ROUNDED,
+        box=g["box"],
         padding=(0, 1),
     )
     cmds_panel = Panel(
@@ -336,7 +398,7 @@ def render_welcome_screen(
         title="[app.section]Commands[/app.section]",
         title_align="left",
         border_style="dim magenta",
-        box=box.ROUNDED,
+        box=g["box"],
         padding=(0, 1),
     )
     console.print(Columns([prompts_panel, cmds_panel], equal=False, expand=True))
@@ -346,16 +408,17 @@ def render_welcome_screen(
         console.print(
             Panel(
                 "GEMINI_API_KEY is not set in `.env`. Messages will return a configuration error until a valid key is added.",
-                title="[app.warning]⚠ Configuration Warning[/app.warning]",
+                title=f"[app.warning]{g['warn']} Configuration Warning[/app.warning]",
                 title_align="left",
                 border_style="yellow",
-                box=box.ROUNDED,
+                box=g["box"],
             )
         )
         console.print()
 
 
 def _render_help_panel(console: Console) -> None:
+    g = _glyphs(console)
     tbl = Table(box=box.SIMPLE, show_header=True, header_style="bold cyan", expand=False)
     tbl.add_column("Command", style="bold magenta", no_wrap=True)
     tbl.add_column("Description", style="bright_white")
@@ -364,10 +427,10 @@ def _render_help_panel(console: Console) -> None:
     console.print(
         Panel(
             tbl,
-            title="[app.section]Help · Available Commands[/app.section]",
+            title=f"[app.section]Help {g['sep']} Available Commands[/app.section]",
             title_align="left",
             border_style="dim cyan",
-            box=box.ROUNDED,
+            box=g["box"],
         )
     )
     console.print()
@@ -469,7 +532,7 @@ def _record_verified_action(
             VerifiedActionItem(
                 cat,
                 lbl,
-                f"Scaled {result.get('service')} [{env}] {result.get('replicas_before')} → {result.get('replicas')} replicas{suf}",
+                f"Scaled {result.get('service')} [{env}] {result.get('replicas_before')} -> {result.get('replicas')} replicas{suf}",
                 result.get("done_at") or ts,
             )
         )
@@ -707,12 +770,12 @@ def _build_tool_activity_panel(
         tbl.add_row(icon, label, args_str, dur)
 
     if not summary.tools and in_progress:
-        tbl.add_row(Text("…", style="app.warning"), Text("Waiting for model / MCP tools…", style="dim"), "—", "—")
+        tbl.add_row(Text(g["ellipsis"], style="app.warning"), Text(f"Waiting for model / MCP tools{g['ellipsis']}", style="dim"), "-", "-")
 
-    subtitle_parts = [f"✓ {summary.ok_count} succeeded", f"✗ {summary.fail_count} failed"]
+    subtitle_parts = [f"{g['ok']} {summary.ok_count} succeeded", f"{g['fail']} {summary.fail_count} failed"]
     running = sum(1 for t in summary.tools if t.status == "running")
     if running:
-        subtitle_parts.append(f"… {running} running")
+        subtitle_parts.append(f"{g['ellipsis']} {running} running")
     title = "[agent.label]MCP ACTIVITY[/agent.label]"
     if in_progress:
         title += " [dim](running)[/dim]"
@@ -721,10 +784,10 @@ def _build_tool_activity_panel(
         tbl,
         title=title,
         title_align="left",
-        subtitle=f"[dim]{'  ·  '.join(subtitle_parts)}[/dim]",
+        subtitle=f"[dim]{('  ' + g['sep'] + '  ').join(subtitle_parts)}[/dim]",
         subtitle_align="right",
         border_style="cyan",
-        box=box.ROUNDED,
+        box=g["box"],
     )
 
 
@@ -736,14 +799,15 @@ def _render_user_input_panel(
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
     """Blue-bordered USER INPUT panel."""
+    g = _glyphs(console)
     safe_text = scrub_secrets(text, extra_secrets)
     console.print(
         Panel(
             Padding(Text(safe_text, style="bright_white"), (0, 1)),
-            title=f"[bold bright_blue]USER INPUT[/bold bright_blue] [dim]· {employee_id}[/dim]",
+            title=f"[bold bright_blue]USER INPUT[/bold bright_blue] [dim]{g['sep']} {employee_id}[/dim]",
             title_align="left",
             border_style="bright_blue",
-            box=box.ROUNDED,
+            box=g["box"],
         )
     )
 
@@ -757,6 +821,7 @@ def _render_action_verification_panel(
     """Green-bordered ACTION VERIFICATION panel distinguishing service changes vs admin records."""
     if not summary.has_trace_events:
         return
+    g = _glyphs(console)
 
     svc_changes = [a for a in summary.verified_actions if a.category in ("production_change", "staging_change")]
     prod_changes = [a for a in svc_changes if a.category == "production_change"]
@@ -776,13 +841,13 @@ def _render_action_verification_panel(
         for item in svc_changes:
             badge_style = "bold green" if item.category == "production_change" else "bold cyan"
             svc_tbl.add_row(
-                Text("✓", style="app.ok"),
+                Text(g["ok"], style="app.ok"),
                 Text(f"[{item.label}]", style=badge_style),
                 Text(scrub_secrets(item.summary, extra_secrets), style="bright_white"),
                 item.timestamp or "",
             )
     else:
-        svc_tbl.add_row(Text("•", style="dim"), Text("", style="dim"), Text("No production or staging service changes executed.", style="dim"), "")
+        svc_tbl.add_row(Text(g["dot"], style="dim"), Text("", style="dim"), Text("No production or staging service changes executed.", style="dim"), "")
     body.add_row(svc_tbl)
 
     # Section 2: Administrative Record Updates & Checks (incidents, notes, pages, approvals)
@@ -796,7 +861,7 @@ def _render_action_verification_panel(
         adm_tbl.add_column(style="dim", justify="right", no_wrap=True)
         for item in admin_items:
             adm_tbl.add_row(
-                Text("✓", style="cyan"),
+                Text(g["ok"], style="cyan"),
                 Text(f"[{item.label}]", style="bold magenta"),
                 Text(scrub_secrets(item.summary, extra_secrets), style="bright_white"),
                 item.timestamp or "",
@@ -809,7 +874,7 @@ def _render_action_verification_panel(
         footer_parts.append(f"{stg_count} staging change(s)")
     if admin_items:
         footer_parts.append(f"{len(admin_items)} admin record update(s)/check(s)")
-    footer = f"[dim]{'  ·  '.join(footer_parts)}[/dim]"
+    footer = f"[dim]{('  ' + g['sep'] + '  ').join(footer_parts)}[/dim]"
 
     console.print(
         Panel(
@@ -819,7 +884,7 @@ def _render_action_verification_panel(
             subtitle=footer,
             subtitle_align="right",
             border_style="green",
-            box=box.ROUNDED,
+            box=g["box"],
         )
     )
 
@@ -832,6 +897,7 @@ def _render_warnings_panel(
     """Amber/yellow bordered EVIDENCE & LIFECYCLE CHECK panel based on actual trace data."""
     if not summary.has_trace_events:
         return
+    g = _glyphs(console)
     status = summary.verification_status
     if status == "VERIFIED":
         badge = Text("VERIFIED", style="app.ok")
@@ -845,10 +911,10 @@ def _render_warnings_panel(
     tbl.add_column(ratio=1)
     if summary.warnings:
         for w in summary.warnings:
-            tbl.add_row(Text("⚠", style="app.warning"), Text(scrub_secrets(w, extra_secrets), style="bright_white"))
+            tbl.add_row(Text(g["warn"], style="app.warning"), Text(scrub_secrets(w, extra_secrets), style="bright_white"))
     elif status == "VERIFIED":
         tbl.add_row(
-            Text("✓", style="app.ok"),
+            Text(g["ok"], style="app.ok"),
             Text(
                 f"All {summary.ok_count} MCP tool call(s) completed with no policy blocks or lifecycle mismatches.",
                 style="bright_white",
@@ -856,7 +922,7 @@ def _render_warnings_panel(
         )
     else:
         tbl.add_row(
-            Text("•", style="app.warning"),
+            Text(g["dot"], style="app.warning"),
             Text("Verification incomplete: review MCP activity and incident records before acting.", style="bright_white"),
         )
     console.print(
@@ -867,7 +933,7 @@ def _render_warnings_panel(
             subtitle=badge,
             subtitle_align="right",
             border_style="yellow",
-            box=box.ROUNDED,
+            box=g["box"],
         )
     )
 
@@ -906,6 +972,7 @@ def _render_panel_response(
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
     """Cyan/teal bordered VELDRA response panel with model name and actual duration footer."""
+    g = _glyphs(console)
     raw = "" if reply is None else str(reply)
     safe_reply = scrub_secrets(raw, extra_secrets).strip()
 
@@ -922,7 +989,7 @@ def _render_panel_response(
         footer_parts.append(model)
     if isinstance(duration_ms, (int, float)):
         footer_parts.append(_format_duration(duration_ms))
-    subtitle = f"[dim]{'  ·  '.join(footer_parts)}[/dim]" if footer_parts else None
+    subtitle = f"[dim]{('  ' + g['sep'] + '  ').join(footer_parts)}[/dim]" if footer_parts else None
 
     console.print(
         Panel(
@@ -932,7 +999,7 @@ def _render_panel_response(
             subtitle=subtitle,
             subtitle_align="right",
             border_style="cyan",
-            box=box.ROUNDED,
+            box=g["box"],
         )
     )
 
@@ -968,14 +1035,14 @@ def _execute_turn_with_live_tools(
 
     summary = TurnTraceSummary()
     with Live(
-        _build_tool_activity_panel(summary, extra_secrets=extra_secrets, in_progress=True),
+        _build_tool_activity_panel(summary, extra_secrets=extra_secrets, in_progress=True, console=console),
         console=console,
         refresh_per_second=8,
         transient=True,
     ) as live:
         while worker.is_alive():
             summary = _parse_trace_events(_read_new_trace_events(trace_file, start_offset))
-            live.update(_build_tool_activity_panel(summary, extra_secrets=extra_secrets, in_progress=True))
+            live.update(_build_tool_activity_panel(summary, extra_secrets=extra_secrets, in_progress=True, console=console))
             time.sleep(0.15)
         worker.join()
 
@@ -1068,6 +1135,7 @@ def run_chat(
                     total_ok=total_ok,
                     total_fail=total_fail,
                     include_session_stats=True,
+                    console=out,
                 )
             )
             out.print()
@@ -1102,7 +1170,7 @@ def run_chat(
             total_fail += turn_summary.fail_count
 
             if turn_summary.tools:
-                out.print(_build_tool_activity_panel(turn_summary, extra_secrets=extra_secrets))
+                out.print(_build_tool_activity_panel(turn_summary, extra_secrets=extra_secrets, console=out))
 
             _render_panel_response(
                 out,
@@ -1122,7 +1190,7 @@ def run_chat(
             err_out.print(
                 Panel(
                     Text(safe_err, style="app.error"),
-                    title="[app.error]✗ Error[/app.error]",
+                    title=f"[app.error]{_glyphs(err_out)['fail']} Error[/app.error]",
                     title_align="left",
                     border_style="red",
                     box=box.ROUNDED,
