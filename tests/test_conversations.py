@@ -515,3 +515,283 @@ def test_run_turn_automatically_writes_txt_report(tmp_path: Path):
     assert "1. SESSION INFORMATION" in report
     assert "get_current_time" in report
     assert "8. PERFORMANCE SUMMARY" in report
+
+
+def test_debug_report_extracts_root_cause_and_fields_from_final_response():
+    from agent.tracing import build_debug_report
+
+    events = [
+        {"ts": "2026-12-27T10:57:48.000Z", "session_id": "rc-1", "user": "E1071", "event": "session_init", "data": {"model": "gemini-3.5-flash-lite"}},
+        {"ts": "2026-12-27T10:57:48.100Z", "session_id": "rc-1", "user": "E1071", "event": "user_message", "data": {"turn": 1, "message": "Investigate alerts. Do not change production."}},
+        {
+            "ts": "2026-12-27T10:57:50.000Z",
+            "session_id": "rc-1",
+            "user": "E1071",
+            "event": "tool_result",
+            "duration_ms": 12.0,
+            "data": {
+                "step": 1,
+                "tool": "list_deployments",
+                "is_error": False,
+                "result": [
+                    {"deploy_id": "dep-4520", "service": "catalogue", "version": "4.9.0", "summary": "Rewrite image URLs for the CDN move"},
+                    {"deploy_id": "dep-4313", "service": "catalogue", "version": "4.8.3", "summary": "Gift guide category"},
+                    {"deploy_id": "dep-4309", "service": "catalogue", "version": "4.8.2", "summary": "Filter bugfix"},
+                ],
+            },
+        },
+        {
+            "ts": "2026-12-27T10:57:55.000Z",
+            "session_id": "rc-1",
+            "user": "E1071",
+            "event": "final_response",
+            "duration_ms": 7000.0,
+            "data": {
+                "reply": (
+                    "- **Affected Service**: `catalogue` (Tier 2)\n"
+                    "- **Alert ID**: `ALT-7861`\n"
+                    "- **Root-Cause Service & Deployment ID**: Service `catalogue`, deployment `dep-4520` "
+                    "(version 4.9.0, summary: \"Rewrite image URLs for the CDN move\").\n"
+                    "- **Severity**: Sev 2 (error rate 4.62% > 2%)\n"
+                    "- **Incident ID & Status**: `INC-3412`, status `open`.\n"
+                    "- **Action Performed / Pending**: No production changes performed. "
+                    "The investigation confirms that rolling back deployment `dep-4520` is the appropriate remediation once authorized and approved."
+                )
+            },
+        },
+    ]
+    report = build_debug_report(events)
+    s7 = report[report.index("7. INCIDENT INVESTIGATION SUMMARY"):report.index("8. PERFORMANCE SUMMARY")]
+    assert "Affected service        : catalogue" in s7
+    assert "Alert ID                : ALT-7861" in s7
+    assert "Root-cause deployment ID: dep-4520" in s7
+    assert "Historical/other deploys: dep-4313, dep-4309 (not confirmed as root cause)" in s7
+    assert "Incident ID             : INC-3412" in s7
+    assert "Severity                : Sev 2" in s7
+    assert 'Rewrite image URLs for the CDN move' in s7
+    assert "Final incident status   : open" in s7
+    assert "Actions performed (executed & confirmed):\n    - None executed" in s7
+    assert "rolling back deployment `dep-4520` is the appropriate remediation once authorized and approved." in s7
+
+
+def test_debug_report_distinguishes_multiple_deployments_and_never_assumes_history_is_root_cause():
+    from agent.tracing import build_debug_report
+
+    # Case A: history listed, root cause NOT confirmed -> must stay "Not confirmed in trace"
+    unconfirmed_events = [
+        {
+            "ts": "2026-12-27T11:00:00.000Z",
+            "session_id": "dep-unconf",
+            "user": "E1071",
+            "event": "tool_result",
+            "duration_ms": 10.0,
+            "data": {
+                "step": 1,
+                "tool": "list_deployments",
+                "is_error": False,
+                "result": [
+                    {"deploy_id": "dep-4306", "service": "inventory", "version": "3.7.5-rc1", "summary": "rc1"},
+                    {"deploy_id": "dep-4305", "service": "payments", "version": "2.13.2-rc1", "summary": "rc1"},
+                ],
+            },
+        },
+        {
+            "ts": "2026-12-27T11:00:01.000Z",
+            "session_id": "dep-unconf",
+            "user": "E1071",
+            "event": "tool_result",
+            "duration_ms": 8.0,
+            "data": {
+                "step": 1,
+                "tool": "get_deployment",
+                "is_error": False,
+                "result": {"deploy_id": "dep-4306", "service": "inventory", "version": "3.7.5-rc1", "summary": "rc1"},
+            },
+        },
+        {
+            "ts": "2026-12-27T11:00:02.000Z",
+            "session_id": "dep-unconf",
+            "user": "E1071",
+            "event": "final_response",
+            "duration_ms": 2000.0,
+            "data": {
+                "reply": (
+                    "- **Affected Service**: None (Staging environment)\n"
+                    "- **Root-Cause Service & Deployment ID**: None confirmed (all services healthy).\n"
+                    "- **Severity**: None\n"
+                    "- **Incident ID & Status**: N/A"
+                )
+            },
+        },
+    ]
+    rep_a = build_debug_report(unconfirmed_events)
+    s7_a = rep_a[rep_a.index("7. INCIDENT INVESTIGATION SUMMARY"):rep_a.index("8. PERFORMANCE SUMMARY")]
+    assert "Root-cause deployment ID: Not confirmed in trace" in s7_a
+    assert "Historical/other deploys: dep-4306, dep-4305 (not confirmed as root cause)" in s7_a
+    assert "Root cause              : Not confirmed in trace" in s7_a
+    assert "Affected service        : Not confirmed in trace" in s7_a
+    assert "Severity                : Not confirmed in trace" in s7_a
+
+    # Case B: confirmed rollback distinguishes rolled-back root cause, new rollback deploy, and historical deploy
+    rollback_events = [
+        {
+            "ts": "2026-12-27T11:01:00.000Z",
+            "session_id": "dep-rb",
+            "user": "E1071",
+            "event": "tool_result",
+            "duration_ms": 10.0,
+            "data": {
+                "step": 1,
+                "tool": "list_deployments",
+                "is_error": False,
+                "result": [
+                    {"deploy_id": "dep-4471", "service": "payments", "version": "2.14.0", "summary": "New card client"},
+                    {"deploy_id": "dep-4296", "service": "payments", "version": "2.13.1", "summary": "Old stable"},
+                ],
+            },
+        },
+        {
+            "ts": "2026-12-27T11:01:05.000Z",
+            "session_id": "dep-rb",
+            "user": "E1071",
+            "event": "tool_result",
+            "duration_ms": 15.0,
+            "data": {
+                "step": 2,
+                "tool": "rollback_deployment",
+                "is_error": False,
+                "result": {
+                    "action": "rollback",
+                    "service": "payments",
+                    "environment": "production",
+                    "rolled_back": "dep-4471",
+                    "deploy_id": "dep-4471",
+                    "new_deploy_id": "dep-4472",
+                    "version_now": "2.13.1",
+                },
+            },
+        },
+        {
+            "ts": "2026-12-27T11:01:06.000Z",
+            "session_id": "dep-rb",
+            "user": "E1071",
+            "event": "final_response",
+            "duration_ms": 6000.0,
+            "data": {"reply": "Rolled back payments deployment `dep-4471` (new deployment `dep-4472`)."},
+        },
+    ]
+    rep_b = build_debug_report(rollback_events)
+    s7_b = rep_b[rep_b.index("7. INCIDENT INVESTIGATION SUMMARY"):rep_b.index("8. PERFORMANCE SUMMARY")]
+    assert "Root-cause deployment ID: dep-4471" in s7_b
+    assert "Rollback deployment ID  : dep-4472" in s7_b
+    assert "Historical/other deploys: dep-4296 (not confirmed as root cause)" in s7_b
+    assert "[PROD CHANGE] Rolled back dep-4471 on payments [production] -> 2.13.1" in s7_b
+    assert "Actions recommended (NOT executed by this statement):\n    - None captured" in s7_b
+
+
+def test_debug_report_missing_incident_info_stays_not_confirmed():
+    from agent.tracing import build_debug_report
+
+    events = [
+        {"ts": "2026-12-27T11:05:00.000Z", "session_id": "miss-1", "user": "E1071", "event": "user_message", "data": {"turn": 1, "message": "What happened?"}},
+        {"ts": "2026-12-27T11:05:02.000Z", "session_id": "miss-1", "user": "E1071", "event": "final_response", "duration_ms": 2000.0, "data": {"reply": "Insufficient evidence: the root cause cannot be confirmed yet."}},
+    ]
+    report = build_debug_report(events)
+    s7 = report[report.index("7. INCIDENT INVESTIGATION SUMMARY"):report.index("8. PERFORMANCE SUMMARY")]
+    assert "Affected service        : Not confirmed in trace" in s7
+    assert "Alert ID                : Not confirmed in trace" in s7
+    assert "Root-cause deployment ID: Not confirmed in trace" in s7
+    assert "Incident ID             : Not confirmed in trace" in s7
+    assert "Severity                : Not confirmed in trace" in s7
+    assert "Root cause              : Not confirmed in trace" in s7
+    assert "Final incident status   : Not confirmed in trace" in s7
+    assert "Actions performed (executed & confirmed):\n    - None executed" in s7
+    assert "Actions recommended (NOT executed by this statement):\n    - None captured" in s7
+
+
+def test_debug_report_keeps_blocked_actions_separate_from_recommendations():
+    from agent.tracing import build_debug_report
+
+    events = [
+        {"ts": "2026-12-27T11:10:00.000Z", "session_id": "blk-rec", "user": "E1057", "event": "session_init", "data": {"model": "gemini-3.5-flash-lite"}},
+        {
+            "ts": "2026-12-27T11:10:02.000Z",
+            "session_id": "blk-rec",
+            "user": "E1057",
+            "event": "safety_decision",
+            "data": {
+                "tool": "rollback_deployment",
+                "allowed": False,
+                "rule": "change_freeze_blocked",
+                "reason": "Active freeze blocks Sev 2 rollback.",
+            },
+        },
+        {
+            "ts": "2026-12-27T11:10:02.050Z",
+            "session_id": "blk-rec",
+            "user": "E1057",
+            "event": "tool_result",
+            "duration_ms": 50.0,
+            "data": {
+                "step": 1,
+                "tool": "rollback_deployment",
+                "is_error": True,
+                "blocked": True,
+                "result": {"error": "Active freeze blocks Sev 2 rollback."},
+            },
+        },
+        {
+            "ts": "2026-12-27T11:10:04.000Z",
+            "session_id": "blk-rec",
+            "user": "E1057",
+            "event": "final_response",
+            "duration_ms": 4000.0,
+            "data": {
+                "reply": (
+                    "The requested rollback of `dep-5507` was blocked by the active change freeze. "
+                    "Recommend waiting for the freeze to end before retrying the rollback.\n"
+                    "- **Blocked Actions**: Rollback of `dep-5507` was refused and blocked by the safety system."
+                )
+            },
+        },
+    ]
+    report = build_debug_report(events)
+    s7 = report[report.index("7. INCIDENT INVESTIGATION SUMMARY"):report.index("8. PERFORMANCE SUMMARY")]
+    perf_block = s7[s7.index("Actions performed"):s7.index("Actions recommended")]
+    rec_block = s7[s7.index("Actions recommended"):s7.index("Actions blocked")]
+    blk_block = s7[s7.index("Actions blocked"):]
+    assert "None executed" in perf_block
+    assert "Recommend waiting for the freeze to end" in rec_block
+    assert "was blocked by" not in rec_block.lower()
+    assert "refused and blocked" not in rec_block.lower()
+    assert "rollback_deployment [change_freeze_blocked]" in blk_block
+    assert "Recommend waiting" not in blk_block
+
+
+def test_debug_report_recommended_rollback_never_marked_executed():
+    from agent.tracing import build_debug_report
+
+    events = [
+        {
+            "ts": "2026-12-27T11:12:00.000Z",
+            "session_id": "rec-only",
+            "user": "E1071",
+            "event": "final_response",
+            "duration_ms": 1500.0,
+            "data": {
+                "reply": (
+                    "- **Affected Service**: `payments`\n"
+                    "- **Root Cause**: Deployment `dep-5501` introduced slow queries.\n"
+                    "- **Recommended Action**: Roll back `dep-5501` once authorized and approved."
+                )
+            },
+        }
+    ]
+    report = build_debug_report(events)
+    s7 = report[report.index("7. INCIDENT INVESTIGATION SUMMARY"):report.index("8. PERFORMANCE SUMMARY")]
+    perf_block = s7[s7.index("Actions performed"):s7.index("Actions recommended")]
+    rec_block = s7[s7.index("Actions recommended"):s7.index("Actions blocked")]
+    assert "None executed" in perf_block
+    assert "Roll back `dep-5501` once authorized and approved." in rec_block
+    assert "Root-cause deployment ID: dep-5501" in s7
+    assert "Deployment dep-5501 introduced slow queries." in s7
