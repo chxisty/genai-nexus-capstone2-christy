@@ -417,7 +417,9 @@ def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
         elif kind == "approval_check" and data.get("passed") is False:
             rule = str(data.get("rule") or "approval_check")
             reason = str(data.get("reason") or "Approval check did not pass.")
-            _add_warning(f"Approval / freeze check [{rule}]: {reason}")
+            # Skip duplicate text already emitted by safety_decision for the same rule/reason.
+            if not any(reason in existing and rule in existing for existing in seen_warnings):
+                _add_warning(f"Approval / freeze check [{rule}]: {reason}")
 
     return summary
 
@@ -464,7 +466,7 @@ def _build_tool_activity_panel(
             icon = Text("…", style="app.warning")
         dur = f"{item.duration_ms:.0f} ms" if isinstance(item.duration_ms, (int, float)) else "…"
         args_str = _sanitize_args_preview(item.arguments, extra_secrets)
-        label = f"{item.tool_name} [blocked]" if item.blocked else item.tool_name
+        label = Text(f"{item.tool_name} [blocked]", style="app.error") if item.blocked else item.tool_name
         tbl.add_row(icon, label, args_str, dur)
 
     if not summary.tools and in_progress:
@@ -501,7 +503,7 @@ def _render_warnings_panel(
     tbl.add_column(style="app.warning", width=2, no_wrap=True)
     tbl.add_column(style="bright_white")
     for w in warnings:
-        tbl.add_row("⚠", scrub_secrets(w, extra_secrets))
+        tbl.add_row("⚠", Text(scrub_secrets(w, extra_secrets)))
     console.print(
         Panel(
             tbl,
