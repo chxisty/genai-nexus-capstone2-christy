@@ -356,6 +356,8 @@ def _extract_incident_from_replies(replies: list[str]) -> dict[str, Any]:
                     continue
 
             # Non-labeled prose fallback for explicit root-cause statements only.
+            if m_label:
+                continue
             plain = _clean_md_value(raw_line)
             if re.search(r"(?i)\b(?:root[\s-]cause\s+is|caused\s+by\s+(?:\w+\s+)?deployment)\b", plain):
                 if not _NEGATIVE_ROOT_CAUSE_PROSE_RE.search(plain):
@@ -631,8 +633,9 @@ def build_debug_report(
     recommendations = _extract_recommendations(replies)
     reply_info = _extract_incident_from_replies(replies)
 
-    for svc in reply_info["affected_services"]:
-        _add_unique(affected_services, svc)
+    if not affected_services:
+        for svc in reply_info["affected_services"]:
+            _add_unique(affected_services, svc.replace("`", ""))
     for aid in reply_info["alert_ids"]:
         _add_unique(alert_ids, aid)
     for iid in reply_info["incident_ids"]:
@@ -649,11 +652,8 @@ def build_debug_report(
     for did in root_cause_deploy_ids:
         meta = deploy_catalog.get(did)
         if meta and meta.get("summary"):
-            already_described = any(
-                did in part.lower() and meta["summary"].lower() in part.lower()
-                for part in root_cause_parts
-            )
-            if not already_described:
+            already_mentioned = any(did in part.lower() for part in root_cause_parts)
+            if not already_mentioned:
                 svc_prefix = f"{meta['service']} " if meta.get("service") else ""
                 _add_unique(root_cause_parts, f"{svc_prefix}deployment {did}: {meta['summary']}")
 
