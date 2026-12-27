@@ -769,7 +769,7 @@ def _render_action_verification_panel(
     body.add_row(Text("Service Changes", style="bold green"))
     svc_tbl = Table.grid(padding=(0, 1), expand=True)
     svc_tbl.add_column(width=2, no_wrap=True)
-    svc_tbl.add_column(width=17, no_wrap=True)
+    svc_tbl.add_column(width=19, no_wrap=True)
     svc_tbl.add_column(ratio=1)
     svc_tbl.add_column(style="dim", justify="right", no_wrap=True)
     if svc_changes:
@@ -791,7 +791,7 @@ def _render_action_verification_panel(
         body.add_row(Text("Administrative Record Updates & Checks", style="bold cyan"))
         adm_tbl = Table.grid(padding=(0, 1), expand=True)
         adm_tbl.add_column(width=2, no_wrap=True)
-        adm_tbl.add_column(width=17, no_wrap=True)
+        adm_tbl.add_column(width=19, no_wrap=True)
         adm_tbl.add_column(ratio=1)
         adm_tbl.add_column(style="dim", justify="right", no_wrap=True)
         for item in admin_items:
