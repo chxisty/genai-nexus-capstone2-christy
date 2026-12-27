@@ -24,7 +24,9 @@ Veldra is a fictional global retailer whose Bengaluru platform team operates six
 
 ## Demo Video
 
-**[ADD DEMO VIDEO LINK]**
+**Demo Video:** Coming Soon
+
+[Demo video link will be added here after recording and uploading.]
 
 ---
 
