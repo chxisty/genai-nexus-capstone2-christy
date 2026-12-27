@@ -750,7 +750,9 @@ def _build_tool_activity_panel(
     *,
     extra_secrets: tuple[str, ...] = (),
     in_progress: bool = False,
+    console: Console | None = None,
 ) -> Panel:
+    g = _glyphs(console) if console is not None else _glyphs(create_console())
     tbl = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold cyan", expand=True, padding=(0, 1))
     tbl.add_column("St", width=3, justify="center", no_wrap=True)
     tbl.add_column("Tool", style="bold bright_white", no_wrap=True)
@@ -759,12 +761,12 @@ def _build_tool_activity_panel(
 
     for item in summary.tools:
         if item.status == "ok":
-            icon = Text("✓", style="app.ok")
+            icon = Text(g["ok"], style="app.ok")
         elif item.status == "error":
-            icon = Text("✗", style="app.error")
+            icon = Text(g["fail"], style="app.error")
         else:
-            icon = Text("…", style="app.warning")
-        dur = f"{item.duration_ms:.0f} ms" if isinstance(item.duration_ms, (int, float)) else "…"
+            icon = Text(g["ellipsis"], style="app.warning")
+        dur = f"{item.duration_ms:.0f} ms" if isinstance(item.duration_ms, (int, float)) else g["ellipsis"]
         args_str = _sanitize_args_preview(item.arguments, extra_secrets)
         label = Text(f"{item.tool_name} [blocked]", style="app.error") if item.blocked else item.tool_name
         tbl.add_row(icon, label, args_str, dur)
