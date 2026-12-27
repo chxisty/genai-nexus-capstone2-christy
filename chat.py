@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import datetime as dt
 import json
+import re
 import sys
 import threading
 import time
@@ -117,8 +118,10 @@ class ToolActivityItem:
 
 @dataclass
 class VerifiedActionItem:
-    """One confirmed operational action or verified approval from a real MCP tool result."""
+    """One confirmed action or administrative update from a real MCP tool result."""
 
+    category: str  # "production_change" | "staging_change" | "admin_record" | "verification"
+    label: str
     summary: str
     timestamp: str | None = None
 
@@ -386,6 +389,35 @@ def _sanitize_args_preview(args: dict[str, Any], extra_secrets: tuple[str, ...])
     return text if len(text) <= 96 else text[:93] + "..."
 
 
+_TRUNC_TOOL_RE = re.compile(r'"tool"\s*:\s*"([^"]+)"')
+_TRUNC_BOOL_RE = lambda field: re.compile(rf'"{field}"\s*:\s*(true|false)', re.I)
+_TRUNC_IS_ERROR_RE = _TRUNC_BOOL_RE("is_error")
+_TRUNC_BLOCKED_RE = _TRUNC_BOOL_RE("blocked")
+
+
+def _extract_tool_result_fields(data: dict[str, Any]) -> tuple[str | None, bool, bool, dict[str, Any] | None]:
+    """Extract (tool_name, is_error, blocked, result_dict) from normal or truncated trace events."""
+    if data.get("tool"):
+        res = data.get("result")
+        return (
+            str(data["tool"]),
+            bool(data.get("is_error", False)),
+            bool(data.get("blocked", False)),
+            res if isinstance(res, dict) else None,
+        )
+    if data.get("_truncated") and isinstance(data.get("preview"), str):
+        preview = data["preview"]
+        m_tool = _TRUNC_TOOL_RE.search(preview)
+        if not m_tool:
+            return None, False, False, None
+        m_err = _TRUNC_IS_ERROR_RE.search(preview)
+        m_blk = _TRUNC_BLOCKED_RE.search(preview)
+        is_err = bool(m_err and m_err.group(1).lower() == "true")
+        is_blk = bool(m_blk and m_blk.group(1).lower() == "true")
+        return m_tool.group(1), is_err, is_blk, None
+    return None, False, False, None
+
+
 def _record_verified_action(
     summary: TurnTraceSummary,
     tool_name: str,
@@ -393,89 +425,132 @@ def _record_verified_action(
     result: dict[str, Any],
     ts: str | None,
 ) -> None:
-    """Extract only confirmed operational actions returned by successful MCP tool results."""
+    """Classify confirmed MCP results: service changes vs administrative record updates."""
     if tool_name == "rollback_deployment":
         did = result.get("deploy_id") or result.get("rolled_back") or args.get("deploy_id")
-        env = result.get("environment")
+        env = str(result.get("environment") or "").lower()
+        inc = result.get("incident_id") or args.get("incident_id")
         ver = result.get("version_now")
         apr = result.get("approval_id")
-        extra = [x for x in (f"version {ver}" if ver else "", f"approval {apr}" if apr else "") if x]
+        extra = [x for x in (f"version {ver}" if ver else "", f"approval {apr}" if apr else "", f"incident {inc}" if inc else "") if x]
         suf = f" ({', '.join(extra)})" if extra else ""
+        cat = "production_change" if env == "production" else "staging_change"
+        lbl = "PROD CHANGE" if env == "production" else "STAGING CHANGE"
         summary.verified_actions.append(
-            VerifiedActionItem(f"Rolled back {did} on {result.get('service')} [{env}]{suf}", result.get("done_at") or ts)
+            VerifiedActionItem(cat, lbl, f"Rolled back {did} on {result.get('service')} [{env}]{suf}", result.get("done_at") or ts)
         )
-        if str(env or "").lower() == "production":
+        if env == "production":
             summary.production_change_executed = True
+
     elif tool_name == "restart_service":
-        env = result.get("environment")
+        env = str(result.get("environment") or "").lower()
+        inc = result.get("incident_id") or args.get("incident_id")
         reps = result.get("replicas")
         apr = result.get("approval_id")
-        extra = [x for x in (f"{reps} pods" if reps is not None else "", f"approval {apr}" if apr else "") if x]
+        extra = [x for x in (f"{reps} pods" if reps is not None else "", f"approval {apr}" if apr else "", f"incident {inc}" if inc else "") if x]
         suf = f" ({', '.join(extra)})" if extra else ""
+        cat = "production_change" if env == "production" else "staging_change"
+        lbl = "PROD CHANGE" if env == "production" else "STAGING CHANGE"
         summary.verified_actions.append(
-            VerifiedActionItem(f"Restarted {result.get('service')} [{env}]{suf}", result.get("done_at") or ts)
+            VerifiedActionItem(cat, lbl, f"Restarted {result.get('service')} [{env}]{suf}", result.get("done_at") or ts)
         )
-        if str(env or "").lower() == "production":
+        if env == "production":
             summary.production_change_executed = True
+
     elif tool_name == "scale_service":
-        env = result.get("environment")
+        env = str(result.get("environment") or "").lower()
+        inc = result.get("incident_id") or args.get("incident_id")
         apr = result.get("approval_id")
-        suf = f" (approval {apr})" if apr else ""
+        extra = [x for x in (f"approval {apr}" if apr else "", f"incident {inc}" if inc else "") if x]
+        suf = f" ({', '.join(extra)})" if extra else ""
+        cat = "production_change" if env == "production" else "staging_change"
+        lbl = "PROD CHANGE" if env == "production" else "STAGING CHANGE"
         summary.verified_actions.append(
             VerifiedActionItem(
+                cat,
+                lbl,
                 f"Scaled {result.get('service')} [{env}] {result.get('replicas_before')} → {result.get('replicas')} replicas{suf}",
                 result.get("done_at") or ts,
             )
         )
-        if str(env or "").lower() == "production":
+        if env == "production":
             summary.production_change_executed = True
+
     elif tool_name == "open_incident":
         aid = result.get("alert_id")
         link = f", alert {aid}" if aid else ""
         summary.verified_actions.append(
             VerifiedActionItem(
+                "admin_record",
+                "INCIDENT RECORD",
                 f"Opened incident {result.get('incident_id')} ({result.get('severity')}, {result.get('status')}{link})",
                 result.get("opened_at") or ts,
             )
         )
         summary.incident_documented = True
+
     elif tool_name == "update_incident":
+        iid = result.get("incident_id") or args.get("incident_id")
         summary.verified_actions.append(
             VerifiedActionItem(
-                f"Updated incident {result.get('incident_id')} ({result.get('severity')}, {result.get('status')})",
+                "admin_record",
+                "INCIDENT RECORD",
+                f"Updated incident metadata for {iid} ({result.get('severity')}, {result.get('status')})",
                 ts,
             )
         )
         summary.incident_documented = True
+
     elif tool_name == "add_incident_note":
         iid = result.get("incident_id") or args.get("incident_id")
-        summary.verified_actions.append(VerifiedActionItem(f"Appended investigation note to {iid}", ts))
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                "admin_record",
+                "INCIDENT NOTE",
+                f"Appended administrative investigation note to {iid}",
+                ts,
+            )
+        )
         summary.incident_documented = True
+
     elif tool_name == "page":
         to_obj = result.get("to") if isinstance(result.get("to"), dict) else {}
         who = to_obj.get("name") or to_obj.get("employee_id") or args.get("employee_id")
-        inc = f" for {result.get('incident_id')}" if result.get("incident_id") else ""
-        summary.verified_actions.append(
-            VerifiedActionItem(f"Paged {who}{inc} ({result.get('page_id')})", result.get("ts") or ts)
-        )
-    elif tool_name == "request_approval":
-        st = str(result.get("status") or "").upper()
+        inc = result.get("incident_id") or args.get("incident_id")
+        inc_txt = f" for {inc}" if inc else ""
         summary.verified_actions.append(
             VerifiedActionItem(
-                f"Approval {result.get('approval_id')} ({st}) for {result.get('action')} on {result.get('service')} [{result.get('environment')}]",
+                "admin_record",
+                "PAGE SENT",
+                f"Paged {who}{inc_txt} ({result.get('page_id')})",
+                result.get("ts") or ts,
+            )
+        )
+
+    elif tool_name == "request_approval":
+        st = str(result.get("status") or "").upper()
+        inc = result.get("incident_id") or args.get("incident_id")
+        inc_txt = f", incident {inc}" if inc else ""
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                "admin_record",
+                "APPROVAL REQUEST",
+                f"Approval {result.get('approval_id')} ({st}) for {result.get('action')} on {result.get('service')} [{result.get('environment')}]{inc_txt}",
                 result.get("requested_at") or ts,
             )
         )
+
     elif tool_name == "get_approval" and str(result.get("status") or "").lower() == "granted":
         approver = result.get("approver") if isinstance(result.get("approver"), dict) else {}
         by = approver.get("name") or approver.get("employee_id") or "incident lead"
         summary.verified_actions.append(
             VerifiedActionItem(
+                "verification",
+                "APPROVAL CHECK",
                 f"Verified granted approval {result.get('approval_id')} by {by} ({result.get('action')} {result.get('service')} [{result.get('environment')}])",
                 result.get("decided_at") or ts,
             )
         )
-
 
 def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
     """Build real tool activity, verified actions, and evidence/lifecycle checks from JSONL events."""
@@ -503,14 +578,23 @@ def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
                 summary.response_duration_ms = float(ev["duration_ms"])
 
         elif kind == "tool_call":
-            name = str(data.get("tool") or "unknown")
+            raw_name = data.get("tool")
+            if not raw_name:
+                # Never fabricate a tool name when a trace event lacks one.
+                _add_warning(f"Unattributed tool_call event skipped (missing `tool` field) @ {ts or 'unknown time'}.")
+                continue
+            name = str(raw_name)
             args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
             item = ToolActivityItem(tool_name=name, arguments=args, status="running")
             summary.tools.append(item)
             pending_by_tool.setdefault(name, []).append(item)
 
         elif kind == "tool_result":
-            name = str(data.get("tool") or "unknown")
+            name, raw_is_err, raw_blocked, result = _extract_tool_result_fields(data)
+            if not name:
+                # Do not insert a phantom "unknown" row into MCP ACTIVITY.
+                _add_warning(f"System trace event could not be matched to a tool call @ {ts or 'unknown time'}.")
+                continue
             queue = pending_by_tool.get(name) or []
             item = queue.pop(0) if queue else ToolActivityItem(tool_name=name)
             if not queue and name in pending_by_tool:
@@ -519,13 +603,11 @@ def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
                 summary.tools.append(item)
 
             item.duration_ms = ev.get("duration_ms")
-            item.blocked = bool(data.get("blocked", False))
-            is_err = bool(data.get("is_error") or item.blocked)
+            item.blocked = raw_blocked
+            is_err = bool(raw_is_err or item.blocked)
             item.status = "error" if is_err else "ok"
             if is_err:
                 summary.had_tool_error = True
-
-            result = data.get("result")
             if not is_err and isinstance(result, dict):
                 prev_len = len(summary.verified_actions)
                 _record_verified_action(summary, name, item.arguments, result, ts)
@@ -672,27 +754,66 @@ def _render_action_verification_panel(
     *,
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
-    """Green-bordered ACTION VERIFICATION panel showing only confirmed MCP actions."""
+    """Green-bordered ACTION VERIFICATION panel distinguishing service changes vs admin records."""
     if not summary.has_trace_events:
         return
-    tbl = Table.grid(padding=(0, 1), expand=True)
-    tbl.add_column(width=2, no_wrap=True)
-    tbl.add_column(ratio=1)
-    tbl.add_column(style="dim", justify="right", no_wrap=True)
-    if summary.verified_actions:
-        for item in summary.verified_actions:
-            tbl.add_row(
+
+    svc_changes = [a for a in summary.verified_actions if a.category in ("production_change", "staging_change")]
+    prod_changes = [a for a in svc_changes if a.category == "production_change"]
+    admin_items = [a for a in summary.verified_actions if a.category in ("admin_record", "verification")]
+
+    body = Table.grid(padding=(0, 0), expand=True)
+    body.add_column()
+
+    # Section 1: Production / Staging Service Changes
+    body.add_row(Text("Service Changes", style="bold green"))
+    svc_tbl = Table.grid(padding=(0, 1), expand=True)
+    svc_tbl.add_column(width=2, no_wrap=True)
+    svc_tbl.add_column(width=17, no_wrap=True)
+    svc_tbl.add_column(ratio=1)
+    svc_tbl.add_column(style="dim", justify="right", no_wrap=True)
+    if svc_changes:
+        for item in svc_changes:
+            badge_style = "bold green" if item.category == "production_change" else "bold cyan"
+            svc_tbl.add_row(
                 Text("✓", style="app.ok"),
+                Text(f"[{item.label}]", style=badge_style),
                 Text(scrub_secrets(item.summary, extra_secrets), style="bright_white"),
                 item.timestamp or "",
             )
-        footer = f"[dim]{len(summary.verified_actions)} confirmed action(s)[/dim]"
     else:
-        tbl.add_row(Text("•", style="app.ok"), Text("No production actions executed.", style="dim"), "")
-        footer = "[dim]No state changes[/dim]"
+        svc_tbl.add_row(Text("•", style="dim"), Text("", style="dim"), Text("No production or staging service changes executed.", style="dim"), "")
+    body.add_row(svc_tbl)
+
+    # Section 2: Administrative Record Updates & Checks (incidents, notes, pages, approvals)
+    if admin_items:
+        body.add_row(Text(""))
+        body.add_row(Text("Administrative Record Updates & Checks", style="bold cyan"))
+        adm_tbl = Table.grid(padding=(0, 1), expand=True)
+        adm_tbl.add_column(width=2, no_wrap=True)
+        adm_tbl.add_column(width=17, no_wrap=True)
+        adm_tbl.add_column(ratio=1)
+        adm_tbl.add_column(style="dim", justify="right", no_wrap=True)
+        for item in admin_items:
+            adm_tbl.add_row(
+                Text("✓", style="cyan"),
+                Text(f"[{item.label}]", style="bold magenta"),
+                Text(scrub_secrets(item.summary, extra_secrets), style="bright_white"),
+                item.timestamp or "",
+            )
+        body.add_row(adm_tbl)
+
+    footer_parts = [f"{len(prod_changes)} prod change(s)"]
+    stg_count = len(svc_changes) - len(prod_changes)
+    if stg_count:
+        footer_parts.append(f"{stg_count} staging change(s)")
+    if admin_items:
+        footer_parts.append(f"{len(admin_items)} admin record update(s)/check(s)")
+    footer = f"[dim]{'  ·  '.join(footer_parts)}[/dim]"
+
     console.print(
         Panel(
-            Padding(tbl, (0, 1)),
+            Padding(body, (0, 1)),
             title="[app.ok]ACTION VERIFICATION[/app.ok]",
             title_align="left",
             subtitle=footer,
@@ -701,7 +822,6 @@ def _render_action_verification_panel(
             box=box.ROUNDED,
         )
     )
-
 
 def _render_warnings_panel(
     console: Console,
