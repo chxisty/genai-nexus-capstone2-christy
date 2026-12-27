@@ -29,8 +29,67 @@ _TRUNC_IS_ERROR_RE = re.compile(r'"is_error"\s*:\s*(true|false)', re.I)
 _TRUNC_BLOCKED_RE = re.compile(r'"blocked"\s*:\s*(true|false)', re.I)
 _DESTRUCTIVE_TOOLS = frozenset({"rollback_deployment", "restart_service", "scale_service"})
 _ADMIN_WRITE_TOOLS = frozenset({"open_incident", "update_incident", "add_incident_note", "page", "request_approval"})
+_DEPLOY_ID_RE = re.compile(r"\bdep-\d+\b", re.I)
+_ALERT_ID_RE = re.compile(r"\bALT-\d+\b", re.I)
+_INCIDENT_ID_RE = re.compile(r"\bINC-\d+\b", re.I)
+_SEV_RE = re.compile(r"\bSev\s*([123])\b", re.I)
+_STATUS_WORD_RE = re.compile(r"\b(open|mitigated|resolved|closed)\b", re.I)
+_SERVICE_TOKEN_RE = re.compile(r"^`?([a-z][a-z0-9_-]*)`?(?:\s*\([^)]*\))?\.?$", re.I)
+_LABELED_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]+|\d+[.)])?\s*\*{0,2}([A-Za-z0-9 /&'_-]{2,45}?)\*{0,2}\s*:\s*(.+?)\s*$"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`\"'])")
+_NEGATIVE_VALUE_RE = re.compile(
+    r"^(?:none|n/?a|unknown|not\s+(?:confirmed|established|known|applicable|determined|available)|"
+    r"cannot\s+be\s+confirmed|no\s+(?:active|firing|confirmed|root[\s-]cause|incident|deployment|"
+    r"service|remediation|recommendation|alert))(?:\b|$)",
+    re.I,
+)
+_NEGATIVE_ROOT_CAUSE_PROSE_RE = re.compile(
+    r"(?i)\b(?:cannot\s+be\s+confirmed|not\s+confirmed|unable\s+to\s+confirm|no\s+root[\s-]cause|"
+    r"was\s+not\s+the\s+root[\s-]cause|not\s+the\s+root[\s-]cause|insufficient\s+evidence|unexplained)\b"
+)
 _RECOMMENDATION_LINE_RE = re.compile(
-    r"(?i)\b(recommend(?:ed|ation)?|waiting\s+for|pending\s+approval|proposed|wait\s+for\s+the\s+freeze|should\s+be\s+(?:rolled\s+back|restarted|scaled|paged)|next\s+step)\b"
+    r"(?i)\b("
+    r"recommend(?:ed|ation|ations|s)?|"
+    r"appropriate\s+remediation|"
+    r"suggested\s+remediation|"
+    r"remediation\s+(?:is|would\s+be|should\s+be)|"
+    r"rolling\s+back\b.{0,90}\b(?:once|after|when|is\s+the\s+appropriate|is\s+recommended|is\s+needed)|"
+    r"roll\s+back\b.{0,90}\b(?:once|after|when|is\s+recommended|is\s+needed|should)|"
+    r"waiting\s+for|"
+    r"pending\s+approval|"
+    r"awaiting\s+(?:further\s+instructions|approval|incident[\s-]lead|authorization|freeze)|"
+    r"proposed\s+(?:rollback|fix|remediation|change|restart|scale|action)|"
+    r"wait\s+for\s+(?:the\s+)?freeze|"
+    r"should\s+be\s+(?:rolled\s+back|restarted|scaled|paged|mitigated|investigated|opened|updated)|"
+    r"next\s+step|"
+    r"i\s+will\s+execute\b.{0,90}\bas\s+soon\s+as|"
+    r"once\s+authorized\s+and\s+approved"
+    r")\b"
+)
+_BLOCKED_OR_REFUSED_RE = re.compile(
+    r"(?i)\b(?:was\s+blocked|blocked\s+by|refused\s+and\s+blocked|cannot\s+execute|"
+    r"is\s+not\s+currently\s+authorized|not\s+authorized\s+to\s+request|"
+    r"prevented\s+the\s+change|no\s+change\s+was\s+performed\s+or\s+requested)\b"
+)
+_EXECUTED_ACTION_SENTENCE_RE = re.compile(
+    r"(?i)^(?:i\s+have\s+)?(?:executed|performed|rolled\s+back|restarted|scaled|opened|"
+    r"updated|paged|submitted|completed|mitigated)\b"
+)
+_PENDING_OVERRIDE_RE = re.compile(
+    r"(?i)\b(?:recommend(?:ed|ation)?|appropriate\s+remediation|suggested\s+remediation|"
+    r"waiting\s+for|pending\s+approval|awaiting|proposed|once\s+authorized|wait\s+for\s+(?:the\s+)?freeze|"
+    r"as\s+soon\s+as)\b"
+)
+_NO_REMEDIATION_RE = re.compile(
+    r"(?i)\bno\s+(?:remediation|action|changes?)\s+(?:required|needed|recommended|performed\s+or\s+requested)\b"
+)
+_PURE_PERFORMED_OR_BLOCKED_LABEL_RE = re.compile(
+    r"(?i)^(?:actions?\s+(?:performed|taken|executed|blocked|refused)|blocked\s+actions?|blocked|refused)$"
+)
+_RECOMMENDATION_LABEL_RE = re.compile(
+    r"(?i)^(?:recommendations?|recommended\s+(?:actions?|remediation|next\s+steps?)|next\s+steps?|proposed\s+remediation)$"
 )
 
 
@@ -157,20 +216,172 @@ def _parse_iso_ts(ts: str | None) -> dt.datetime | None:
         return None
 
 
+def _clean_md_value(text: str) -> str:
+    cleaned = str(text or "").strip()
+    cleaned = re.sub(r"^\*{1,2}\s*", "", cleaned)
+    cleaned = re.sub(r"\s*\*{1,2}$", "", cleaned)
+    return cleaned.replace("**", "").strip()
+
+
+def _is_negative_value(text: str) -> bool:
+    cleaned = _clean_md_value(text).lstrip("`").strip()
+    return not cleaned or bool(_NEGATIVE_VALUE_RE.match(cleaned))
+
+
+def _canonical_deploy_id(raw: str) -> str:
+    return raw.lower()
+
+
 def _extract_recommendations(replies: list[str]) -> list[str]:
+    """Extract remediation recommendations from final responses without including executed/blocked actions."""
     recs: list[str] = []
     seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        item = _clean_md_value(text).strip()
+        if len(item) < 12 or _NO_REMEDIATION_RE.search(item):
+            return
+        if _BLOCKED_OR_REFUSED_RE.search(item):
+            return
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            recs.append(item[:240])
+
     for reply in replies:
         for raw_line in reply.splitlines():
             line = raw_line.strip().lstrip("-*• ").strip()
-            if not line or len(line) < 12:
+            if not line or line.startswith("#"):
                 continue
-            if _RECOMMENDATION_LINE_RE.search(line) and line not in seen:
-                seen.add(line)
-                recs.append(line[:240])
-                if len(recs) >= 6:
-                    return recs
+
+            m_label = _LABELED_LINE_RE.match(raw_line)
+            label = ""
+            content = line
+            if m_label:
+                label = _clean_md_value(m_label.group(1))
+                content = _clean_md_value(m_label.group(2))
+                if _PURE_PERFORMED_OR_BLOCKED_LABEL_RE.match(label):
+                    continue
+                if _RECOMMENDATION_LABEL_RE.match(label):
+                    if not _is_negative_value(content):
+                        _add(content)
+                        if len(recs) >= 6:
+                            return recs
+                    continue
+
+            sentences = _SENTENCE_SPLIT_RE.split(content) or [content]
+            for sent in sentences:
+                s = _clean_md_value(sent).strip()
+                if len(s) < 12 or _NO_REMEDIATION_RE.search(s) or _BLOCKED_OR_REFUSED_RE.search(s):
+                    continue
+                if _EXECUTED_ACTION_SENTENCE_RE.search(s) and not _PENDING_OVERRIDE_RE.search(s):
+                    continue
+                if _RECOMMENDATION_LINE_RE.search(s):
+                    _add(s)
+                    if len(recs) >= 6:
+                        return recs
     return recs
+
+
+def _extract_incident_from_replies(replies: list[str]) -> dict[str, Any]:
+    """Extract explicit incident fields from final_response text without fabricating unconfirmed values."""
+    affected_services: list[str] = []
+    alert_ids: list[str] = []
+    incident_ids: list[str] = []
+    root_cause_deploy_ids: list[str] = []
+    singular_deploy_ids: list[str] = []
+    root_cause_texts: list[str] = []
+    severity: str | None = None
+    status: str | None = None
+
+    def _add(bucket: list[str], val: str) -> None:
+        item = val.strip()
+        if item and item not in bucket:
+            bucket.append(item)
+
+    for reply in replies:
+        for raw_line in reply.splitlines():
+            m_label = _LABELED_LINE_RE.match(raw_line)
+            if m_label:
+                label = _clean_md_value(m_label.group(1)).lower()
+                val = _clean_md_value(m_label.group(2))
+
+                if re.match(r"^affected\s+services?$", label):
+                    if not _is_negative_value(val):
+                        m_svc = _SERVICE_TOKEN_RE.match(val)
+                        _add(affected_services, m_svc.group(1) if m_svc else val)
+                    continue
+
+                if re.match(r"^alert(?:\s+id)?$", label):
+                    for aid in _ALERT_ID_RE.findall(val):
+                        _add(alert_ids, aid.upper())
+                    continue
+
+                if re.match(r"^incident(?:\s+id)?(?:\s*(?:&|and)\s*status)?$", label):
+                    if not _is_negative_value(val):
+                        for iid in _INCIDENT_ID_RE.findall(val):
+                            _add(incident_ids, iid.upper())
+                        if "status" in label or re.search(r"(?i)\bstatus\b", val):
+                            m_st = _STATUS_WORD_RE.search(val)
+                            if m_st:
+                                status = m_st.group(1).lower()
+                    continue
+
+                if re.match(r"^(?:final\s+)?(?:incident\s+)?status$", label):
+                    if not _is_negative_value(val):
+                        m_st = _STATUS_WORD_RE.search(val)
+                        if m_st:
+                            status = m_st.group(1).lower()
+                    continue
+
+                if re.match(r"^(?:incident\s+)?severity$", label):
+                    if not _is_negative_value(val):
+                        m_sev = _SEV_RE.search(val)
+                        if m_sev:
+                            severity = f"Sev {m_sev.group(1)}"
+                    continue
+
+                if "root cause" in label or "root-cause" in label:
+                    if not _is_negative_value(val) and not _NEGATIVE_ROOT_CAUSE_PROSE_RE.search(val):
+                        _add(root_cause_texts, val.replace("`", ""))
+                        for did in _DEPLOY_ID_RE.findall(val):
+                            _add(root_cause_deploy_ids, _canonical_deploy_id(did))
+                    continue
+
+                if re.match(r"^(?:root[\s-]cause\s+)?deployment(?:\s+id)?$", label):
+                    if not _is_negative_value(val):
+                        ids = [_canonical_deploy_id(d) for d in _DEPLOY_ID_RE.findall(val)]
+                        if len(ids) == 1:
+                            _add(singular_deploy_ids, ids[0])
+                    continue
+
+            # Non-labeled prose fallback for explicit root-cause statements only.
+            plain = _clean_md_value(raw_line)
+            if re.search(r"(?i)\b(?:root[\s-]cause\s+is|caused\s+by\s+(?:\w+\s+)?deployment)\b", plain):
+                if not _NEGATIVE_ROOT_CAUSE_PROSE_RE.search(plain):
+                    for did in _DEPLOY_ID_RE.findall(plain):
+                        _add(root_cause_deploy_ids, _canonical_deploy_id(did))
+                    _add(root_cause_texts, plain.replace("`", ""))
+
+        # Opportunistically capture explicit alert/incident IDs referenced in final responses.
+        for aid in _ALERT_ID_RE.findall(reply):
+            _add(alert_ids, aid.upper())
+        for iid in _INCIDENT_ID_RE.findall(reply):
+            _add(incident_ids, iid.upper())
+
+    if root_cause_texts:
+        for did in singular_deploy_ids:
+            _add(root_cause_deploy_ids, did)
+
+    return {
+        "affected_services": affected_services,
+        "alert_ids": alert_ids,
+        "incident_ids": incident_ids,
+        "root_cause_deploy_ids": root_cause_deploy_ids,
+        "severity": severity,
+        "status": status,
+        "root_cause_texts": root_cause_texts,
+    }
 
 
 def build_debug_report(
@@ -203,7 +414,10 @@ def build_debug_report(
     # Incident summary accumulators (derived strictly from actual trace events)
     alert_ids: list[str] = []
     incident_ids: list[str] = []
-    deploy_ids: list[str] = []
+    root_cause_deploy_ids: list[str] = []
+    rollback_deploy_ids: list[str] = []
+    observed_deploy_ids: list[str] = []
+    deploy_catalog: dict[str, dict[str, str]] = {}
     affected_services: list[str] = []
     root_cause_parts: list[str] = []
     evidence_items: list[str] = []
@@ -301,9 +515,14 @@ def build_debug_report(
 
                 elif tool_name == "get_deployment":
                     did = res_val.get("deploy_id")
-                    _add_unique(deploy_ids, did)
-                    if res_val.get("service") and res_val.get("summary"):
-                        _add_unique(root_cause_parts, f"{res_val.get('service')} deployment {did}: {res_val.get('summary')}")
+                    if did:
+                        norm_did = _canonical_deploy_id(str(did))
+                        _add_unique(observed_deploy_ids, norm_did)
+                        deploy_catalog[norm_did] = {
+                            "service": str(res_val.get("service") or ""),
+                            "version": str(res_val.get("version") or ""),
+                            "summary": str(res_val.get("summary") or ""),
+                        }
 
                 elif tool_name in ("open_incident", "update_incident", "add_incident_note", "get_incident"):
                     iid = res_val.get("incident_id")
@@ -339,8 +558,14 @@ def build_debug_report(
                     env = str(res_val.get("environment") or "").lower()
                     tag = "[PROD CHANGE]" if env == "production" else "[STAGING CHANGE]"
                     if tool_name == "rollback_deployment":
-                        did = res_val.get("deploy_id") or res_val.get("rolled_back")
-                        _add_unique(deploy_ids, did)
+                        did = res_val.get("rolled_back") or res_val.get("deploy_id")
+                        new_did = res_val.get("new_deploy_id")
+                        if did:
+                            norm_did = _canonical_deploy_id(str(did))
+                            _add_unique(root_cause_deploy_ids, norm_did)
+                            _add_unique(observed_deploy_ids, norm_did)
+                        if new_did:
+                            _add_unique(rollback_deploy_ids, _canonical_deploy_id(str(new_did)))
                         actions_performed.append(
                             f"{tag} Rolled back {did} on {res_val.get('service')} [{env}] -> {res_val.get('version_now')}"
                         )
@@ -355,9 +580,18 @@ def build_debug_report(
                         )
 
             elif rec["status"] == "SUCCESS" and tool_name == "list_deployments" and isinstance(res_val, list):
-                for dep in res_val[:3]:
+                for dep in res_val:
                     if isinstance(dep, dict) and dep.get("deploy_id"):
-                        _add_unique(deploy_ids, dep["deploy_id"])
+                        norm_did = _canonical_deploy_id(str(dep["deploy_id"]))
+                        _add_unique(observed_deploy_ids, norm_did)
+                        deploy_catalog.setdefault(
+                            norm_did,
+                            {
+                                "service": str(dep.get("service") or ""),
+                                "version": str(dep.get("version") or ""),
+                                "summary": str(dep.get("summary") or ""),
+                            },
+                        )
 
         elif kind == "safety_decision":
             entry = {
@@ -393,7 +627,40 @@ def build_debug_report(
         t0, t1 = _parse_iso_ts(started_at), _parse_iso_ts(ended_at)
         total_session_ms = (t1 - t0).total_seconds() * 1000.0 if (t0 and t1) else 0.0
 
-    recommendations = _extract_recommendations([fr["reply"] for fr in final_responses])
+    replies = [fr["reply"] for fr in final_responses]
+    recommendations = _extract_recommendations(replies)
+    reply_info = _extract_incident_from_replies(replies)
+
+    for svc in reply_info["affected_services"]:
+        _add_unique(affected_services, svc)
+    for aid in reply_info["alert_ids"]:
+        _add_unique(alert_ids, aid)
+    for iid in reply_info["incident_ids"]:
+        _add_unique(incident_ids, iid)
+    for did in reply_info["root_cause_deploy_ids"]:
+        _add_unique(root_cause_deploy_ids, did)
+    if not severity_val and reply_info["severity"]:
+        severity_val = reply_info["severity"]
+    if not final_incident_status and reply_info["status"]:
+        final_incident_status = reply_info["status"]
+
+    for txt in reply_info["root_cause_texts"]:
+        _add_unique(root_cause_parts, txt)
+    for did in root_cause_deploy_ids:
+        meta = deploy_catalog.get(did)
+        if meta and meta.get("summary"):
+            already_described = any(
+                did in part.lower() and meta["summary"].lower() in part.lower()
+                for part in root_cause_parts
+            )
+            if not already_described:
+                svc_prefix = f"{meta['service']} " if meta.get("service") else ""
+                _add_unique(root_cause_parts, f"{svc_prefix}deployment {did}: {meta['summary']}")
+
+    historical_deploy_ids = [
+        did for did in observed_deploy_ids
+        if did not in root_cause_deploy_ids and did not in rollback_deploy_ids
+    ]
 
     # Assemble 8-section readable report
     out: list[str] = []
@@ -511,13 +778,21 @@ def build_debug_report(
 
     # 7. Incident Investigation Summary
     out.extend(["7. INCIDENT INVESTIGATION SUMMARY", sub])
-    out.append(f"  Affected service     : {', '.join(affected_services) if affected_services else 'Not established in trace'}")
-    out.append(f"  Alert ID             : {', '.join(alert_ids) if alert_ids else 'Not established in trace'}")
-    out.append(f"  Deployment ID        : {', '.join(deploy_ids) if deploy_ids else 'None referenced in trace'}")
-    out.append(f"  Incident ID          : {', '.join(incident_ids) if incident_ids else 'None recorded in trace'}")
-    out.append(f"  Severity             : {severity_val or 'Not established in trace'}")
-    out.append(f"  Root cause           : {'; '.join(root_cause_parts) if root_cause_parts else 'Not confirmed in trace'}")
-    out.append(f"  Final incident status: {final_incident_status or 'Not established in trace'}")
+    out.append(f"  Affected service        : {', '.join(affected_services) if affected_services else 'Not confirmed in trace'}")
+    out.append(f"  Alert ID                : {', '.join(alert_ids) if alert_ids else 'Not confirmed in trace'}")
+    out.append(
+        f"  Root-cause deployment ID: {', '.join(root_cause_deploy_ids) if root_cause_deploy_ids else 'Not confirmed in trace'}"
+    )
+    if rollback_deploy_ids:
+        out.append(f"  Rollback deployment ID  : {', '.join(rollback_deploy_ids)}")
+    if historical_deploy_ids:
+        out.append(
+            f"  Historical/other deploys: {', '.join(historical_deploy_ids)} (not confirmed as root cause)"
+        )
+    out.append(f"  Incident ID             : {', '.join(incident_ids) if incident_ids else 'Not confirmed in trace'}")
+    out.append(f"  Severity                : {severity_val or 'Not confirmed in trace'}")
+    out.append(f"  Root cause              : {'; '.join(root_cause_parts) if root_cause_parts else 'Not confirmed in trace'}")
+    out.append(f"  Final incident status   : {final_incident_status or 'Not confirmed in trace'}")
     out.append("  Supporting evidence  :")
     if evidence_items:
         for item in evidence_items:
