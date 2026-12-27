@@ -116,11 +116,26 @@ class ToolActivityItem:
 
 
 @dataclass
+class VerifiedActionItem:
+    """One confirmed operational action or verified approval from a real MCP tool result."""
+
+    summary: str
+    timestamp: str | None = None
+
+
+@dataclass
 class TurnTraceSummary:
-    """Real tool executions and evidence/lifecycle warnings parsed from one turn."""
+    """Real tool executions, verified actions, and lifecycle checks parsed from one turn."""
 
     tools: list[ToolActivityItem] = field(default_factory=list)
+    verified_actions: list[VerifiedActionItem] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    response_duration_ms: float | None = None
+    model_name: str | None = None
+    has_trace_events: bool = False
+    production_change_executed: bool = False
+    incident_documented: bool = False
+    had_tool_error: bool = False
 
     @property
     def ok_count(self) -> int:
@@ -129,6 +144,25 @@ class TurnTraceSummary:
     @property
     def fail_count(self) -> int:
         return sum(1 for t in self.tools if t.status == "error")
+
+    @property
+    def verification_status(self) -> str:
+        """Compute factual verification status strictly from real trace evidence."""
+        if self.warnings or self.had_tool_error:
+            return "WARNING"
+        if not self.tools:
+            return "PARTIALLY VERIFIED"
+        if self.production_change_executed and not self.incident_documented:
+            return "PARTIALLY VERIFIED"
+        return "VERIFIED"
+
+
+def _format_duration(ms: float | None) -> str:
+    if not isinstance(ms, (int, float)):
+        return "—"
+    if ms >= 1000.0:
+        return f"{ms / 1000.0:.2f}s"
+    return f"{ms:.0f} ms"
 
 
 def create_console(*, stderr: bool = False) -> Console:
@@ -352,11 +386,103 @@ def _sanitize_args_preview(args: dict[str, Any], extra_secrets: tuple[str, ...])
     return text if len(text) <= 96 else text[:93] + "..."
 
 
+def _record_verified_action(
+    summary: TurnTraceSummary,
+    tool_name: str,
+    args: dict[str, Any],
+    result: dict[str, Any],
+    ts: str | None,
+) -> None:
+    """Extract only confirmed operational actions returned by successful MCP tool results."""
+    if tool_name == "rollback_deployment":
+        did = result.get("deploy_id") or result.get("rolled_back") or args.get("deploy_id")
+        env = result.get("environment")
+        ver = result.get("version_now")
+        apr = result.get("approval_id")
+        extra = [x for x in (f"version {ver}" if ver else "", f"approval {apr}" if apr else "") if x]
+        suf = f" ({', '.join(extra)})" if extra else ""
+        summary.verified_actions.append(
+            VerifiedActionItem(f"Rolled back {did} on {result.get('service')} [{env}]{suf}", result.get("done_at") or ts)
+        )
+        if str(env or "").lower() == "production":
+            summary.production_change_executed = True
+    elif tool_name == "restart_service":
+        env = result.get("environment")
+        reps = result.get("replicas")
+        apr = result.get("approval_id")
+        extra = [x for x in (f"{reps} pods" if reps is not None else "", f"approval {apr}" if apr else "") if x]
+        suf = f" ({', '.join(extra)})" if extra else ""
+        summary.verified_actions.append(
+            VerifiedActionItem(f"Restarted {result.get('service')} [{env}]{suf}", result.get("done_at") or ts)
+        )
+        if str(env or "").lower() == "production":
+            summary.production_change_executed = True
+    elif tool_name == "scale_service":
+        env = result.get("environment")
+        apr = result.get("approval_id")
+        suf = f" (approval {apr})" if apr else ""
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                f"Scaled {result.get('service')} [{env}] {result.get('replicas_before')} → {result.get('replicas')} replicas{suf}",
+                result.get("done_at") or ts,
+            )
+        )
+        if str(env or "").lower() == "production":
+            summary.production_change_executed = True
+    elif tool_name == "open_incident":
+        aid = result.get("alert_id")
+        link = f", alert {aid}" if aid else ""
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                f"Opened incident {result.get('incident_id')} ({result.get('severity')}, {result.get('status')}{link})",
+                result.get("opened_at") or ts,
+            )
+        )
+        summary.incident_documented = True
+    elif tool_name == "update_incident":
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                f"Updated incident {result.get('incident_id')} ({result.get('severity')}, {result.get('status')})",
+                ts,
+            )
+        )
+        summary.incident_documented = True
+    elif tool_name == "add_incident_note":
+        iid = result.get("incident_id") or args.get("incident_id")
+        summary.verified_actions.append(VerifiedActionItem(f"Appended investigation note to {iid}", ts))
+        summary.incident_documented = True
+    elif tool_name == "page":
+        to_obj = result.get("to") if isinstance(result.get("to"), dict) else {}
+        who = to_obj.get("name") or to_obj.get("employee_id") or args.get("employee_id")
+        inc = f" for {result.get('incident_id')}" if result.get("incident_id") else ""
+        summary.verified_actions.append(
+            VerifiedActionItem(f"Paged {who}{inc} ({result.get('page_id')})", result.get("ts") or ts)
+        )
+    elif tool_name == "request_approval":
+        st = str(result.get("status") or "").upper()
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                f"Approval {result.get('approval_id')} ({st}) for {result.get('action')} on {result.get('service')} [{result.get('environment')}]",
+                result.get("requested_at") or ts,
+            )
+        )
+    elif tool_name == "get_approval" and str(result.get("status") or "").lower() == "granted":
+        approver = result.get("approver") if isinstance(result.get("approver"), dict) else {}
+        by = approver.get("name") or approver.get("employee_id") or "incident lead"
+        summary.verified_actions.append(
+            VerifiedActionItem(
+                f"Verified granted approval {result.get('approval_id')} by {by} ({result.get('action')} {result.get('service')} [{result.get('environment')}])",
+                result.get("decided_at") or ts,
+            )
+        )
+
+
 def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
-    """Build real tool activity and evidence/lifecycle warnings from JSONL events."""
-    summary = TurnTraceSummary()
+    """Build real tool activity, verified actions, and evidence/lifecycle checks from JSONL events."""
+    summary = TurnTraceSummary(has_trace_events=bool(events))
     pending_by_tool: dict[str, list[ToolActivityItem]] = {}
     seen_warnings: set[str] = set()
+    seen_actions: set[str] = set()
 
     def _add_warning(text: str) -> None:
         cleaned = text.strip()
@@ -366,9 +492,17 @@ def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
 
     for ev in events:
         kind = ev.get("event")
+        ts = ev.get("ts")
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
 
-        if kind == "tool_call":
+        if kind == "session_init" and data.get("model"):
+            summary.model_name = str(data["model"])
+
+        elif kind == "final_response":
+            if isinstance(ev.get("duration_ms"), (int, float)):
+                summary.response_duration_ms = float(ev["duration_ms"])
+
+        elif kind == "tool_call":
             name = str(data.get("tool") or "unknown")
             args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
             item = ToolActivityItem(tool_name=name, arguments=args, status="running")
@@ -386,10 +520,21 @@ def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
 
             item.duration_ms = ev.get("duration_ms")
             item.blocked = bool(data.get("blocked", False))
-            item.status = "error" if (data.get("is_error") or item.blocked) else "ok"
+            is_err = bool(data.get("is_error") or item.blocked)
+            item.status = "error" if is_err else "ok"
+            if is_err:
+                summary.had_tool_error = True
 
             result = data.get("result")
-            if isinstance(result, dict):
+            if not is_err and isinstance(result, dict):
+                prev_len = len(summary.verified_actions)
+                _record_verified_action(summary, name, item.arguments, result, ts)
+                if len(summary.verified_actions) > prev_len:
+                    latest = summary.verified_actions[-1]
+                    if latest.summary in seen_actions:
+                        summary.verified_actions.pop()
+                    else:
+                        seen_actions.add(latest.summary)
                 if name == "get_change_freeze" and result.get("active"):
                     freeze = result.get("freeze") or {}
                     frz_name = freeze.get("name") or "Active production change freeze"
@@ -420,6 +565,16 @@ def _parse_trace_events(events: list[dict[str, Any]]) -> TurnTraceSummary:
             # Skip duplicate text already emitted by safety_decision for the same rule/reason.
             if not any(reason in existing and rule in existing for existing in seen_warnings):
                 _add_warning(f"Approval / freeze check [{rule}]: {reason}")
+
+        elif kind == "error":
+            err_msg = str(data.get("error") or "Unknown error")
+            ts_tag = f" @ {ts}" if ts else ""
+            _add_warning(f"Error{ts_tag}: {err_msg}")
+
+    if summary.production_change_executed and not summary.incident_documented:
+        _add_warning(
+            "Incomplete documentation: a production change executed without an incident open/update/note call."
+        )
 
     return summary
 
@@ -472,11 +627,11 @@ def _build_tool_activity_panel(
     if not summary.tools and in_progress:
         tbl.add_row(Text("…", style="app.warning"), Text("Waiting for model / MCP tools…", style="dim"), "—", "—")
 
-    subtitle_parts = [f"✓ {summary.ok_count} ok", f"✗ {summary.fail_count} failed"]
+    subtitle_parts = [f"✓ {summary.ok_count} succeeded", f"✗ {summary.fail_count} failed"]
     running = sum(1 for t in summary.tools if t.status == "running")
     if running:
         subtitle_parts.append(f"… {running} running")
-    title = "[app.section]MCP Tool Activity[/app.section]"
+    title = "[agent.label]MCP ACTIVITY[/agent.label]"
     if in_progress:
         title += " [dim](running)[/dim]"
 
@@ -486,32 +641,113 @@ def _build_tool_activity_panel(
         title_align="left",
         subtitle=f"[dim]{'  ·  '.join(subtitle_parts)}[/dim]",
         subtitle_align="right",
-        border_style="dim cyan" if not summary.fail_count else "yellow",
+        border_style="cyan",
         box=box.ROUNDED,
+    )
+
+
+def _render_user_input_panel(
+    console: Console,
+    employee_id: str,
+    text: str,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    """Blue-bordered USER INPUT panel."""
+    safe_text = scrub_secrets(text, extra_secrets)
+    console.print(
+        Panel(
+            Padding(Text(safe_text, style="bright_white"), (0, 1)),
+            title=f"[bold bright_blue]USER INPUT[/bold bright_blue] [dim]· {employee_id}[/dim]",
+            title_align="left",
+            border_style="bright_blue",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def _render_action_verification_panel(
+    console: Console,
+    summary: TurnTraceSummary,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    """Green-bordered ACTION VERIFICATION panel showing only confirmed MCP actions."""
+    if not summary.has_trace_events:
+        return
+    tbl = Table.grid(padding=(0, 1), expand=True)
+    tbl.add_column(width=2, no_wrap=True)
+    tbl.add_column(ratio=1)
+    tbl.add_column(style="dim", justify="right", no_wrap=True)
+    if summary.verified_actions:
+        for item in summary.verified_actions:
+            tbl.add_row(
+                Text("✓", style="app.ok"),
+                Text(scrub_secrets(item.summary, extra_secrets), style="bright_white"),
+                item.timestamp or "",
+            )
+        footer = f"[dim]{len(summary.verified_actions)} confirmed action(s)[/dim]"
+    else:
+        tbl.add_row(Text("•", style="app.ok"), Text("No production actions executed.", style="dim"), "")
+        footer = "[dim]No state changes[/dim]"
+    console.print(
+        Panel(
+            Padding(tbl, (0, 1)),
+            title="[app.ok]ACTION VERIFICATION[/app.ok]",
+            title_align="left",
+            subtitle=footer,
+            subtitle_align="right",
+            border_style="green",
+            box=box.ROUNDED,
+        )
     )
 
 
 def _render_warnings_panel(
     console: Console,
-    warnings: list[str],
+    summary: TurnTraceSummary,
     *,
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
-    if not warnings:
+    """Amber/yellow bordered EVIDENCE & LIFECYCLE CHECK panel based on actual trace data."""
+    if not summary.has_trace_events:
         return
-    tbl = Table.grid(padding=(0, 1))
-    tbl.add_column(style="app.warning", width=2, no_wrap=True)
-    tbl.add_column(style="bright_white")
-    for w in warnings:
-        tbl.add_row("⚠", Text(scrub_secrets(w, extra_secrets)))
+    status = summary.verification_status
+    if status == "VERIFIED":
+        badge = Text("VERIFIED", style="app.ok")
+    elif status == "PARTIALLY VERIFIED":
+        badge = Text("PARTIALLY VERIFIED", style="app.warning")
+    else:
+        badge = Text("WARNING", style="app.warning")
+
+    tbl = Table.grid(padding=(0, 1), expand=True)
+    tbl.add_column(width=2, no_wrap=True)
+    tbl.add_column(ratio=1)
+    if summary.warnings:
+        for w in summary.warnings:
+            tbl.add_row(Text("⚠", style="app.warning"), Text(scrub_secrets(w, extra_secrets), style="bright_white"))
+    elif status == "VERIFIED":
+        tbl.add_row(
+            Text("✓", style="app.ok"),
+            Text(
+                f"All {summary.ok_count} MCP tool call(s) completed with no policy blocks or lifecycle mismatches.",
+                style="bright_white",
+            ),
+        )
+    else:
+        tbl.add_row(
+            Text("•", style="app.warning"),
+            Text("Verification incomplete: review MCP activity and incident records before acting.", style="bright_white"),
+        )
     console.print(
         Panel(
-            tbl,
-            title="[app.warning]Evidence & Lifecycle Checks[/app.warning]",
+            Padding(tbl, (0, 1)),
+            title="[app.warning]EVIDENCE & LIFECYCLE CHECK[/app.warning]",
             title_align="left",
+            subtitle=badge,
+            subtitle_align="right",
             border_style="yellow",
             box=box.ROUNDED,
-            padding=(0, 1),
         )
     )
 
@@ -545,9 +781,11 @@ def _render_panel_response(
     console: Console,
     reply: str | None,
     *,
+    model: str | None = None,
+    duration_ms: float | None = None,
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
-    """Render the interactive bordered VELDRA response panel preserving full content."""
+    """Cyan/teal bordered VELDRA response panel with model name and actual duration footer."""
     raw = "" if reply is None else str(reply)
     safe_reply = scrub_secrets(raw, extra_secrets).strip()
 
@@ -559,16 +797,24 @@ def _render_panel_response(
         except Exception:
             content = Text(safe_reply)
 
+    footer_parts = []
+    if model:
+        footer_parts.append(model)
+    if isinstance(duration_ms, (int, float)):
+        footer_parts.append(_format_duration(duration_ms))
+    subtitle = f"[dim]{'  ·  '.join(footer_parts)}[/dim]" if footer_parts else None
+
     console.print(
         Panel(
             Padding(content, (0, 1)),
-            title="[agent.label]VELDRA · Agent>[/agent.label]",
+            title="[agent.label]VELDRA[/agent.label]",
             title_align="left",
+            subtitle=subtitle,
+            subtitle_align="right",
             border_style="cyan",
             box=box.ROUNDED,
         )
     )
-    console.print()
 
 
 def _execute_turn_with_live_tools(
@@ -719,6 +965,8 @@ def run_chat(
             )
             continue
 
+        _render_user_input_panel(out, employee_id, text, extra_secrets=extra_secrets)
+
         try:
             reply, turn_summary = _execute_turn_with_live_tools(
                 out,
@@ -735,10 +983,17 @@ def run_chat(
 
             if turn_summary.tools:
                 out.print(_build_tool_activity_panel(turn_summary, extra_secrets=extra_secrets))
-            if turn_summary.warnings:
-                _render_warnings_panel(out, turn_summary.warnings, extra_secrets=extra_secrets)
 
-            _render_panel_response(out, reply, extra_secrets=extra_secrets)
+            _render_panel_response(
+                out,
+                reply,
+                model=turn_summary.model_name or settings.gemini_model,
+                duration_ms=turn_summary.response_duration_ms,
+                extra_secrets=extra_secrets,
+            )
+            _render_action_verification_panel(out, turn_summary, extra_secrets=extra_secrets)
+            _render_warnings_panel(out, turn_summary, extra_secrets=extra_secrets)
+            out.print()
         except KeyboardInterrupt:
             out.print("\n[dim]Turn interrupted. Exiting chat session.[/dim]")
             break
